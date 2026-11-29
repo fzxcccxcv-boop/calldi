@@ -22,7 +22,8 @@ from pyrogram.types import (
 )
 from pyrogram.errors import (
     SessionPasswordNeeded, PhoneCodeInvalid, PhoneCodeExpired,
-    PasswordHashInvalid, UserAlreadyParticipant, FloodWait
+    PasswordHashInvalid, UserAlreadyParticipant, FloodWait,
+    MessageNotModified
 )
 from pyrogram.raw.functions.phone import CreateGroupCall
 
@@ -131,10 +132,10 @@ def build_boosted_wav(input_path: str, mode_key: str) -> str:
 class MultiJSONDatabase:
     """
     Manages 4 dedicated JSON files with atomic writes:
-      1. sessions.json   -> All userbot sessions, session metadata, host history
-      2. admins.json     -> Owner, admins, sudousers, whitelist, bans, auth modes
-      3. processes.json  -> Active voice calls, active loops, rr tasks, bot processes
-      4. management.json -> Audios, rr_texts, settings, stats, notes, audit logs
+1. sessions.json   -> All userbot sessions, session metadata, host history
+2. admins.json     -> Owner, admins, sudousers, whitelist, bans, auth modes
+3. processes.json  -> Active voice calls, active loops, rr tasks, bot processes
+4. management.json -> Audios, rr_texts, settings, stats, notes, audit logs
     """
     KEY_ROUTING = {
         # sessions.json
@@ -249,7 +250,6 @@ class MultiJSONDatabase:
     def _init_stores(self):
         with self._lock:
             defaults = self._default_schema()
-            # Migrate from legacy lexii_db.json if present and new stores don't exist yet
             legacy_data = {}
             if os.path.exists(LEGACY_DB_FILE) and not os.path.exists(SESSIONS_JSON):
                 try:
@@ -259,12 +259,10 @@ class MultiJSONDatabase:
                 except Exception as e:
                     print(f"⚠️ Legacy migration read warning: {e}")
 
-            # Load each modular JSON file
             loaded = {}
             for store_name, path in self.FILE_MAP.items():
                 loaded.update(self._read_json(path))
 
-            # Merge priority: loaded modular JSON -> legacy JSON -> default schema
             for k, default_val in defaults.items():
                 if k in loaded:
                     self.data[k] = loaded[k]
@@ -273,7 +271,6 @@ class MultiJSONDatabase:
                 else:
                     self.data[k] = default_val
 
-            # Ensure nested settings keys exist
             for sk, sv in defaults["settings"].items():
                 if sk not in self.data["settings"]:
                     self.data["settings"][sk] = sv
@@ -300,13 +297,11 @@ class MultiJSONDatabase:
         with self._lock:
             for store_name in self.FILE_MAP:
                 self.save_store(store_name)
-            # Also sync legacy file for backward compatibility
             try:
                 self._atomic_write(LEGACY_DB_FILE, self.data)
             except Exception:
                 pass
 
-    # Dict-compatible interface so all existing db[...] operations work seamlessly
     def __getitem__(self, key):
         return self.data[key]
 
@@ -570,7 +565,7 @@ class CallEngine:
             if HighQualityAudio is not None:
                 return AudioPiped(
                     wav_path,
-                     HighQualityAudio(),
+                    HighQualityAudio(),
                     additional_ffmpeg_parameters="-stream_loop -1"
                 )
             return AudioPiped(wav_path, additional_ffmpeg_parameters="-stream_loop -1")
@@ -651,6 +646,26 @@ class CallEngine:
 # 🤖 MAIN CONTROLLER BOT
 # ==========================================
 bot = Client("lexii_controller_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
+
+async def safe_edit(message: Message, text: str, reply_markup=None):
+    try:
+        await message.edit_text(text, reply_markup=reply_markup)
+    except MessageNotModified:
+        pass
+
+async def safe_edit_markup(message: Message, reply_markup=None):
+    try:
+        await message.edit_reply_markup(reply_markup=reply_markup)
+    except MessageNotModified:
+        pass
+
+async def clear_user_state(uid: int):
+    st = USER_STATES.pop(uid, None)
+    if st and isinstance(st, dict) and st.get("client"):
+        try:
+            await st["client"].disconnect()
+        except Exception:
+            pass
 
 def format_uptime(sec):
     d = int(sec // 86400)
@@ -737,7 +752,7 @@ def build_settings_kb():
 # ==========================================
 @bot.on_message(filters.command("start") & filters.private)
 async def start_cmd(client: Client, message: Message):
-    USER_STATES.pop(message.from_user.id, None)
+    await clear_user_state(message.from_user.id)
 
     if is_banned(message.from_user.id):
         return await message.reply_text("🚫 You are banned from using Lexii Swarm.")
@@ -800,7 +815,8 @@ async def bot_pm_join_cmd(client: Client, message: Message):
     raw = message.matches[0].group(1).strip()
     status = await message.reply_text(f"🐝 Joining `{len(ACTIVE_USERBOTS)}` bot(s)...")
     ok, details = await swarm_join_group(raw)
-    await status.edit_text(
+    await safe_edit(
+        status,
         f"🔗 **Swarm Join Report ({ok}/{len(ACTIVE_USERBOTS)} Ready)**\n\n"
         + "\n".join(details) +
         f"\n\n💡 Type `cll` in the group to start the voice call.",
@@ -821,8 +837,9 @@ async def callback_handler(client: Client, cb: CallbackQuery):
 
         # ─── MAIN MENU ───
         if data == "back_main":
-            USER_STATES.pop(uid, None)
-            await cb.message.edit_text(
+            await clear_user_state(uid)
+            await safe_edit(
+                cb.message,
                 f"🎙 **Lexii Swarm Controller v{VERSION}**\n"
                 f"🤖 Active Bots: `{len(ACTIVE_USERBOTS)}`",
                 reply_markup=get_main_menu()
@@ -831,7 +848,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
         elif data == "public_stats":
             s = db.get("user_stats", {})
             sync_processes_json()
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"📊 **Public Stats**\n"
                 f"🐝 Active Userbots: `{len(ACTIVE_USERBOTS)}`\n"
                 f"👥 Total Hosts: `{len(s)}`\n"
@@ -843,7 +861,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
 
         elif data == "public_profile":
             st = db.get("user_stats", {}).get(str(uid), {})
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"ℹ️ **Your Profile**\n"
                 f"🆔 ID: `{uid}`\n"
                 f"📈 Hosted Bots: `{st.get('hosted_count', 0)}`\n"
@@ -866,7 +885,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
                 f"• `{k}` **{v.get('name')}** — `{v.get('status')}`"
                 for k, v in list(procs.items())[:10]
             ] or ["• No active userbot processes"]
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"⚙️ **Live Process Manager (`processes.json`)**\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"🤖 **Bot Processes:** `{len(procs)}`\n"
@@ -896,7 +916,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
                 except Exception:
                     pass
             sync_processes_json()
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"✅ Verified/reconnected `{reconnected}/{len(ACTIVE_USERBOTS)}` userbot processes.",
                 reply_markup=build_owner_kb()
             )
@@ -914,7 +935,7 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             ACTIVE_RR_TASKS.clear()
             sync_processes_json()
             await cb.answer(f"🛑 Stopped {stopped} .rr raid process(es)!", show_alert=True)
-            await cb.message.edit_text(build_owner_text(), reply_markup=build_owner_kb())
+            await safe_edit(cb.message, build_owner_text(), reply_markup=build_owner_kb())
 
         elif data == "proc_flush":
             if not is_sudo(uid):
@@ -933,7 +954,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             for name, path in db.FILE_MAP.items():
                 sz = os.path.getsize(path) if os.path.exists(path) else 0
                 info_lines.append(f"📄 `{path}` — `{sz} bytes`")
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "🗄 **Modular JSON Storage Engine**\n"
                 "━━━━━━━━━━━━━━━━━━━━━━\n"
                 + "\n".join(info_lines) +
@@ -969,7 +991,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_authorized(uid):
                 return await cb.answer("❌ Admins only!", show_alert=True)
             USER_STATES[uid] = {"action": "awaiting_join_link"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "🔗 **Swarm Auto-Join Group**\n\n"
                 "Send the **Invite Link** (`https://t.me/+...`) or **Username** (`@groupname`).\n"
                 "All active userbots will join together.",
@@ -988,14 +1011,15 @@ async def callback_handler(client: Client, cb: CallbackQuery):
                 [InlineKeyboardButton("🎵 Set for ALL Modes (Master)", callback_data="up_default")],
                 [InlineKeyboardButton("🔙 Back", callback_data="back_main")]
             ])
-            await cb.message.edit_text("📤 **Upload Audio / VN**\n\nSelect a mode:", reply_markup=kb)
+            await safe_edit(cb.message, "📤 **Upload Audio / VN**\n\nSelect a mode:", reply_markup=kb)
 
         elif data.startswith("up_"):
             if uid != OWNER_ID:
                 return await cb.answer("❌ Owner only!", show_alert=True)
             mode = data.replace("up_", "")
             USER_STATES[uid] = {"action": "upload_audio", "mode": mode}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"🎙 **Send your Voice Note / Audio file** for `{mode}`.\n*(/start to cancel)*"
             )
 
@@ -1010,8 +1034,11 @@ async def callback_handler(client: Client, cb: CallbackQuery):
                 cur = db.get("user_stats", {}).get(str(uid), {}).get("hosted_count", 0)
                 if cur >= max_bots:
                     return await cb.answer(f"❌ Limit reached ({max_bots} bots max).", show_alert=True)
+            await clear_user_state(uid)
             USER_STATES[uid] = {"action": "awaiting_phone"}
-            await cb.message.edit_text(
+            await cb.answer()
+            await safe_edit(
+                cb.message,
                 "📱 **Userbot Hoster**\n\nStep 1/3: Send phone number with country code.\nExample: `+919876543210`",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="back_main")]])
             )
@@ -1022,7 +1049,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
                 return await cb.answer("❌ Admins only!", show_alert=True)
             admins = "\n".join([f"• `{a}`" for a in db["admins"]]) or "None"
             ub_names = ", ".join([f"`{u['name']}`" for u in ACTIVE_USERBOTS]) or "None"
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"👮 **Admin Panel (`admins.json`)**\n\n"
                 f"🤖 **Active Bots ({len(ACTIVE_USERBOTS)}):** {ub_names}\n"
                 f"👥 **Admins:**\n{admins}\n"
@@ -1040,7 +1068,7 @@ async def callback_handler(client: Client, cb: CallbackQuery):
         elif data == "menu_owner":
             if not is_authorized(uid):
                 return await cb.answer("❌ Admins only!", show_alert=True)
-            await cb.message.edit_text(build_owner_text(), reply_markup=build_owner_kb())
+            await safe_edit(cb.message, build_owner_text(), reply_markup=build_owner_kb())
 
         elif data == "owner_stats":
             if not is_authorized(uid):
@@ -1049,7 +1077,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             total = sum(v.get("hosted_count", 0) for v in s.values())
             modes = db.get("mode_usage", {})
             mode_str = " · ".join(f"`{k}`:{v}" for k, v in modes.items()) or "No data"
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"📊 **Detailed Statistics**\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"🐝 Active Userbots: `{len(ACTIVE_USERBOTS)}`\n"
@@ -1077,7 +1106,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
                 b = "🚫" if int(u) in db.get("banned_users", []) else "✅"
                 un = f"@{info['username']}" if info.get("username") else ""
                 lines.append(f"{b} `{u}` **{info.get('first_name','?')}** {un}\n   📈 `{info.get('hosted_count',0)}` host(s)")
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"👥 **Users** (Top {min(15,len(sorted_u))}/{len(sorted_u)})\n\n" + "\n\n".join(lines),
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("🔍 Search User", callback_data="owner_search_user")],
@@ -1089,7 +1119,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_authorized(uid):
                 return await cb.answer("❌ Admins only!", show_alert=True)
             USER_STATES[uid] = {"action": "search_user"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "🔍 **Search User**\n\nSend the User ID or username (without @).",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="menu_owner")]])
             )
@@ -1097,7 +1128,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
         elif data == "owner_bans":
             if not is_authorized(uid):
                 return await cb.answer("❌ Admins only!", show_alert=True)
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"🚫 **Ban Management (`admins.json`)**\n"
                 f"Users: `{len(db.get('banned_users', []))}` · Groups: `{len(db.get('banned_groups', []))}`",
                 reply_markup=InlineKeyboardMarkup([
@@ -1115,7 +1147,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_authorized(uid):
                 return await cb.answer("❌ Admins only!", show_alert=True)
             USER_STATES[uid] = {"action": "ban_user"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "🚫 Send User ID to ban:",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_bans")]])
             )
@@ -1124,7 +1157,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_authorized(uid):
                 return await cb.answer("❌ Admins only!", show_alert=True)
             USER_STATES[uid] = {"action": "unban_user"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "✅ Send User ID to unban:",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_bans")]])
             )
@@ -1133,7 +1167,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_authorized(uid):
                 return await cb.answer("❌ Admins only!", show_alert=True)
             USER_STATES[uid] = {"action": "ban_group"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "🚫 Send Group ID to ban:",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_bans")]])
             )
@@ -1142,7 +1177,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_authorized(uid):
                 return await cb.answer("❌ Admins only!", show_alert=True)
             USER_STATES[uid] = {"action": "unban_group"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "✅ Send Group ID to unban:",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_bans")]])
             )
@@ -1158,7 +1194,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             for b in banned[:20]:
                 info = stats.get(str(b), {})
                 lines.append(f"🚫 `{b}` **{info.get('first_name','?')}**")
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"📋 **Banned Users** ({len(banned)})\n\n" + "\n".join(lines),
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="owner_bans")]])
             )
@@ -1169,7 +1206,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             banned = db.get("banned_groups", [])
             if not banned:
                 return await cb.answer("No banned groups!", show_alert=True)
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"📋 **Banned Groups** ({len(banned)})\n\n" + "\n".join(f"• `{g}`" for g in banned[:30]),
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="owner_bans")]])
             )
@@ -1187,7 +1225,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
                     f"   👤 Host: `{e.get('user_id','?')}` · 📞 `{e.get('phone','N/A')}`\n"
                     f"   🕒 {e.get('datetime','—')}"
                 )
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"📜 **Host History (`sessions.json`)** (latest {min(12,len(h))}/{len(h)})\n\n" + "\n\n".join(lines),
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="menu_owner")]])
             )
@@ -1196,7 +1235,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
         elif data == "owner_settings":
             if not is_authorized(uid):
                 return await cb.answer("❌ Admins only!", show_alert=True)
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "⚙️ **Settings & Management (`management.json`)**",
                 reply_markup=build_settings_kb()
             )
@@ -1208,13 +1248,14 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             s["maintenance"] = not s.get("maintenance", False)
             save_db(db)
             await cb.answer(f"Maintenance: {'ON' if s['maintenance'] else 'OFF'}", show_alert=True)
-            await cb.message.edit_reply_markup(reply_markup=build_settings_kb())
+            await safe_edit_markup(cb.message, reply_markup=build_settings_kb())
 
         elif data == "owner_set_max_bots":
             if not is_sudo(uid):
                 return await cb.answer("❌ Sudo only!", show_alert=True)
             USER_STATES[uid] = {"action": "set_max_bots"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "📊 Send max bots per user (0 = unlimited):",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_settings")]])
             )
@@ -1223,7 +1264,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_sudo(uid):
                 return await cb.answer("❌ Sudo only!", show_alert=True)
             USER_STATES[uid] = {"action": "set_max_sessions"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "💾 Send max total sessions (0 = unlimited):",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_settings")]])
             )
@@ -1232,7 +1274,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_sudo(uid):
                 return await cb.answer("❌ Sudo only!", show_alert=True)
             USER_STATES[uid] = {"action": "set_force_sub"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "🚪 Send channel username (e.g. `@mychannel`) or `off` to disable:",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_settings")]])
             )
@@ -1241,7 +1284,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_sudo(uid):
                 return await cb.answer("❌ Sudo only!", show_alert=True)
             USER_STATES[uid] = {"action": "set_log_channel"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "📝 Send log channel ID or username, or `off`:",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_settings")]])
             )
@@ -1250,7 +1294,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_sudo(uid):
                 return await cb.answer("❌ Sudo only!", show_alert=True)
             USER_STATES[uid] = {"action": "set_rr_delay"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "⏱ Send .rr delay in seconds (e.g. `0.6`):",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_settings")]])
             )
@@ -1259,7 +1304,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_sudo(uid):
                 return await cb.answer("❌ Sudo only!", show_alert=True)
             USER_STATES[uid] = {"action": "set_anti_flood"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "🛡 Send anti-flood delay in seconds (e.g. `1.0`):",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_settings")]])
             )
@@ -1270,14 +1316,15 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             db["whitelist_only_mode"] = not db.get("whitelist_only_mode", False)
             save_db(db)
             await cb.answer(f"Whitelist Mode: {'ON' if db['whitelist_only_mode'] else 'OFF'}", show_alert=True)
-            await cb.message.edit_reply_markup(reply_markup=build_settings_kb())
+            await safe_edit_markup(cb.message, reply_markup=build_settings_kb())
 
         # ─── BROADCAST ───
         elif data == "owner_broadcast":
             if not is_sudo(uid):
                 return await cb.answer("❌ Sudo only!", show_alert=True)
             USER_STATES[uid] = {"action": "broadcast"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "📢 **Broadcast**\n\nSend the message to broadcast to all hosts.",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_settings")]])
             )
@@ -1314,7 +1361,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_sudo(uid):
                 return await cb.answer("❌ Sudo only!", show_alert=True)
             USER_STATES[uid] = {"action": "import_db"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "📥 **Import DB**\n\nSend a `.json` backup file or a `.zip` bundle containing the JSON stores.",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_settings")]])
             )
@@ -1333,7 +1381,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
                 lines.append(
                     f"📞 `{cid}` — mode `{info.get('mode','?')}` · {info.get('bots',0)} bots · {dur}"
                 )
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"📞 **Active Calls (`processes.json`)** ({len(calls)})\n\n" + "\n".join(lines),
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("🚪 Force Leave All", callback_data="owner_force_leave_calls")],
@@ -1354,7 +1403,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             db["active_calls"] = {}
             sync_processes_json()
             save_db(db)
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "✅ All userbots left all calls.",
                 reply_markup=build_owner_kb()
             )
@@ -1372,7 +1422,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
                     f"`{e['time']}` **{e['action']}** — user `{e['user']}`"
                     + (f" · {e['detail']}" if e.get("detail") else "")
                 )
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"📋 **Audit Log** (latest 20)\n\n" + "\n".join(lines),
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="menu_owner")]])
             )
@@ -1382,7 +1433,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_sudo(uid):
                 return await cb.answer("❌ Sudo only!", show_alert=True)
             sudos = "\n".join(f"• `{s}`" for s in db.get("sudousers", [])) or "None"
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"🌟 **Sudo Users (`admins.json`)**\n\n{sudos}",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("➕ Add Sudo", callback_data="owner_add_sudo"),
@@ -1395,7 +1447,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if uid != OWNER_ID:
                 return await cb.answer("❌ Owner only!", show_alert=True)
             USER_STATES[uid] = {"action": "add_sudo"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "🌟 Send User ID to add as Sudo:",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_sudo")]])
             )
@@ -1404,7 +1457,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if uid != OWNER_ID:
                 return await cb.answer("❌ Owner only!", show_alert=True)
             USER_STATES[uid] = {"action": "rem_sudo"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "➖ Send User ID to remove from Sudo:",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_sudo")]])
             )
@@ -1414,7 +1468,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_authorized(uid):
                 return await cb.answer("❌ Admins only!", show_alert=True)
             admins = "\n".join(f"• `{a}`" for a in db["admins"]) or "None"
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"👮 **Admins (`admins.json`)**\n\n{admins}",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("➕ Add Admin", callback_data="owner_add_admin"),
@@ -1427,7 +1482,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if uid != OWNER_ID:
                 return await cb.answer("❌ Owner only!", show_alert=True)
             USER_STATES[uid] = {"action": "add_admin"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "➕ Send User ID to add as Admin:",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_admins")]])
             )
@@ -1436,7 +1492,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if uid != OWNER_ID:
                 return await cb.answer("❌ Owner only!", show_alert=True)
             USER_STATES[uid] = {"action": "rem_admin"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "➖ Send User ID to remove from Admins:",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_admins")]])
             )
@@ -1447,7 +1504,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
                 return await cb.answer("❌ Admins only!", show_alert=True)
             rr = db.get("rr_texts", [])
             preview = "\n".join(f"`{i+1}.` {t}" for i, t in enumerate(rr[-10:])) or "None"
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 f"📝 **.rr Texts (`management.json`)** (`{len(rr)}` saved)\n\n{preview}",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("➕ Add Texts", callback_data="owner_add_rr_text"),
@@ -1460,7 +1518,8 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             if not is_authorized(uid):
                 return await cb.answer("❌ Admins only!", show_alert=True)
             USER_STATES[uid] = {"action": "add_rr_text"}
-            await cb.message.edit_text(
+            await safe_edit(
+                cb.message,
                 "📝 Send the `.rr` text (multiple lines = multiple texts).",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="owner_rr_panel")]])
             )
@@ -1471,7 +1530,7 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             db["rr_texts"] = []
             save_db(db)
             await cb.answer("✅ .rr texts cleared!", show_alert=True)
-            await cb.message.edit_text(build_owner_text(), reply_markup=build_owner_kb())
+            await safe_edit(cb.message, build_owner_text(), reply_markup=build_owner_kb())
 
         # ─── TOGGLE PUBLIC ADMIN ───
         elif data == "toggle_public_admin":
@@ -1481,8 +1540,18 @@ async def callback_handler(client: Client, cb: CallbackQuery):
             save_db(db)
             status = "ENABLED" if db["public_admin_mode"] else "DISABLED"
             await cb.answer(f"Public Admin Mode: {status}", show_alert=True)
-            await cb.message.edit_reply_markup(reply_markup=get_main_menu())
+            await safe_edit_markup(cb.message, reply_markup=get_main_menu())
 
+        try:
+            await cb.answer()
+        except Exception:
+            pass
+
+    except MessageNotModified:
+        try:
+            await cb.answer()
+        except Exception:
+            pass
     except Exception as e:
         print(f"⚠️ Callback error: {e}")
         try:
@@ -1505,10 +1574,10 @@ async def handle_private_inputs(client: Client, message: Message):
     if uid not in USER_STATES:
         return
     if is_banned(uid):
-        USER_STATES.pop(uid, None)
+        await clear_user_state(uid)
         return await message.reply_text("🚫 Banned.")
     if is_maintenance_blocked(uid):
-        USER_STATES.pop(uid, None)
+        await clear_user_state(uid)
         return await message.reply_text(db["settings"].get("maintenance_message"))
 
     state = USER_STATES[uid]
@@ -1522,7 +1591,8 @@ async def handle_private_inputs(client: Client, message: Message):
         USER_STATES.pop(uid, None)
         status = await message.reply_text(f"🐝 Joining `{len(ACTIVE_USERBOTS)}` bot(s)...")
         ok, details = await swarm_join_group(raw)
-        await status.edit_text(
+        await safe_edit(
+            status,
             f"🔗 **Report ({ok}/{len(ACTIVE_USERBOTS)} ready)**\n\n" + "\n".join(details),
             reply_markup=get_main_menu()
         )
@@ -1568,12 +1638,13 @@ async def handle_private_inputs(client: Client, message: Message):
             save_db(db)
             USER_STATES.pop(uid, None)
             audit(uid, "audio_upload", mode)
-            await status.edit_text(
+            await safe_edit(
+                status,
                 f"✅ Audio uploaded for `{mode}`!",
                 reply_markup=get_main_menu()
             )
         except Exception as e:
-            await status.edit_text(f"❌ Error: `{e}`", reply_markup=get_main_menu())
+            await safe_edit(status, f"❌ Error: `{e}`", reply_markup=get_main_menu())
 
     # ─── ADD / REM ADMIN ───
     elif action == "add_admin":
@@ -1814,7 +1885,8 @@ async def handle_private_inputs(client: Client, message: Message):
                 failed += 1
         USER_STATES.pop(uid, None)
         audit(uid, "broadcast", f"sent={sent} failed={failed}")
-        await status.edit_text(
+        await safe_edit(
+            status,
             f"✅ Broadcast: `{sent}` sent · `{failed}` failed",
             reply_markup=get_main_menu()
         )
@@ -1873,7 +1945,8 @@ async def handle_private_inputs(client: Client, message: Message):
                 "code_hash": sent.phone_code_hash,
                 "client": temp
             }
-            await status.edit_text(
+            await safe_edit(
+                status,
                 "📩 **OTP Sent!**\n\nStep 2/3: Enter OTP **with spaces** (e.g. `1 2 3 4 5`):"
             )
         except Exception as e:
@@ -1882,7 +1955,7 @@ async def handle_private_inputs(client: Client, message: Message):
             except Exception:
                 pass
             USER_STATES.pop(uid, None)
-            await status.edit_text(f"❌ Error: `{e}`", reply_markup=get_main_menu())
+            await safe_edit(status, f"❌ Error: `{e}`", reply_markup=get_main_menu())
 
     elif action == "awaiting_otp":
         if not message.text:
@@ -1956,7 +2029,6 @@ async def finalize_userbot(uid: int, temp: Client, message: Message, phone: str 
             db["sessions"].append(session_str)
 
         now = time.time()
-        # Record metadata in sessions.json
         s_meta = db.setdefault("session_meta", {})
         s_meta[str(me.id)] = {
             "userbot_id": me.id,
@@ -2000,13 +2072,15 @@ async def finalize_userbot(uid: int, temp: Client, message: Message, phone: str 
         audit(uid, "userbot_host", f"{me.id}")
         await log_event(f"🚀 Userbot hosted: **{me.first_name}** (`{me.id}`) by `{uid}`")
 
-        await status.edit_text(
+        await safe_edit(
+            status,
             f"✅ **Lexii Userbot LIVE on `{me.first_name}` (`{me.id}`)!**\n"
             f"🤖 Swarm: `{len(ACTIVE_USERBOTS)}` bot(s)",
             reply_markup=get_main_menu()
         )
     except Exception as e:
-        await status.edit_text(
+        await safe_edit(
+            status,
             f"❌ Boot failed: `{type(e).__name__}: {e}`",
             reply_markup=get_main_menu()
         )
@@ -2260,7 +2334,8 @@ async def start_single_userbot(session_str: str):
             link = raw.split(maxsplit=1)[1].strip()
             st = await message.reply_text(f"🐝 Joining `{len(ACTIVE_USERBOTS)}` bot(s)...")
             ok, det = await swarm_join_group(link)
-            await st.edit_text(
+            await safe_edit(
+                st,
                 f"🔗 **Report ({ok}/{len(ACTIVE_USERBOTS)})**\n\n" + "\n".join(det)
             )
 

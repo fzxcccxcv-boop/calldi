@@ -67,8 +67,8 @@ except ImportError:
 VERSION = "4.0"
 API_ID = int(os.environ.get("API_ID", 35222361))
 API_HASH = os.environ.get("API_HASH", "37e25f9cff15259a786c55da0b0af3f3")
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "8570478868:AAGRM_w35z1kFdZbWLksjcPpB8M1l6TX41s")
-OWNER_ID = int(os.environ.get("OWNER_ID", 7642402152))
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9261127082:AAGW-p6AnIyUxC-QDJe97Rw-lLVQDIUkpig")
+OWNER_ID = int(os.environ.get("OWNER_ID",9031941475))
 PORT = int(os.environ.get("PORT", 8080))
 
 os.makedirs("audios", exist_ok=True)
